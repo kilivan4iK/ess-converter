@@ -1,0 +1,456 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+internal static class Program
+{
+    private static int Main(string[] args)
+    {
+        if (args.Length == 0)
+        {
+            Console.Error.WriteLine("Usage: WarnoEssToWav.exe <file.ess> [more files...]");
+            return 1;
+        }
+
+        try
+        {
+            foreach (string arg in args)
+            {
+                ConvertFile(arg);
+            }
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 1;
+        }
+    }
+
+    private static void ConvertFile(string inputPath)
+    {
+        byte[] fileData = File.ReadAllBytes(inputPath);
+        if (fileData.Length < 64)
+            throw new InvalidDataException("File too small: " + inputPath);
+
+        string magic = Encoding.ASCII.GetString(fileData, 0, 4);
+        if (magic != "ESCR")
+            throw new InvalidDataException("Unsupported header in " + inputPath);
+
+        int headerSize = ReadInt32BE(fileData, 4);
+        int channels = ReadInt32LE(fileData, 8);
+        int sampleRate = ReadInt32LE(fileData, 16);
+        int frameCount = ReadInt32LE(fileData, 20);
+
+        if (channels != 1 && channels != 2)
+            throw new InvalidDataException("Only mono and stereo are supported in this converter: " + inputPath);
+
+        List<int> scannedOffsets = new List<int>();
+        int offsetPos = headerSize + 20;
+        int previousOffset = -1;
+
+        while (offsetPos + 4 <= fileData.Length)
+        {
+            int offset = ReadInt32BE(fileData, offsetPos);
+            if (previousOffset != -1 && offset <= previousOffset)
+                break;
+
+            scannedOffsets.Add(offset);
+
+            int dataStartRelative = 20 + (scannedOffsets.Count * 4);
+            if (offset == fileData.Length - (headerSize + dataStartRelative))
+                break;
+
+            previousOffset = offset;
+            offsetPos += 4;
+        }
+
+        if (scannedOffsets.Count < 2)
+            throw new InvalidDataException("Could not parse WARNO ESS offsets: " + inputPath);
+
+        int dataStart = headerSize + 20 + (scannedOffsets.Count * 4);
+        string outputPath = Path.ChangeExtension(inputPath, ".wav");
+
+        using (FileStream fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (BinaryWriter writer = new BinaryWriter(fs))
+        {
+            WriteWavHeader(writer, channels, sampleRate, frameCount);
+
+            if (channels == 1)
+            {
+                ConvertMono(fileData, dataStart, scannedOffsets, frameCount, writer, inputPath);
+            }
+            else
+            {
+                ConvertStereo(fileData, dataStart, scannedOffsets, frameCount, writer, inputPath);
+            }
+        }
+
+        Console.WriteLine(Path.GetFileName(inputPath) + " -> " + Path.GetFileName(outputPath));
+    }
+
+    private static void ConvertMono(byte[] fileData, int dataStart, List<int> scannedOffsets, int frameCount, BinaryWriter writer, string inputPath)
+    {
+        int firstBlockSize = scannedOffsets[1] - scannedOffsets[0];
+        List<int> blockEnds = new List<int>(scannedOffsets.Count + 1);
+        blockEnds.Add(firstBlockSize);
+        blockEnds.AddRange(scannedOffsets);
+
+        int remainingFrames = frameCount;
+        int previousEnd = 0;
+
+        for (int blockIndex = 0; blockIndex < blockEnds.Count; blockIndex++)
+        {
+            int end = blockEnds[blockIndex];
+            int chunkSize = end - previousEnd;
+            int framesThisBlock = (blockIndex < blockEnds.Count - 1) ? 1024 : remainingFrames;
+            byte[] chunk = new byte[chunkSize];
+            Buffer.BlockCopy(fileData, dataStart + previousEnd, chunk, 0, chunkSize);
+
+            short[] samples = DecodeSingleChannelChunk(chunk, framesThisBlock, inputPath, blockIndex);
+            WriteMono(writer, samples);
+
+            previousEnd = end;
+            remainingFrames -= framesThisBlock;
+        }
+    }
+
+    private static void ConvertStereo(byte[] fileData, int dataStart, List<int> scannedOffsets, int frameCount, BinaryWriter writer, string inputPath)
+    {
+        const int FramesPerBlock = 512;
+        int firstBlockSize = scannedOffsets[1] - scannedOffsets[0];
+        List<int> blockEnds = new List<int>(scannedOffsets.Count + 1);
+        blockEnds.Add(firstBlockSize);
+        blockEnds.AddRange(scannedOffsets);
+
+        int remainingFrames = frameCount;
+        int previousEnd = 0;
+
+        for (int blockIndex = 0; blockIndex < blockEnds.Count; blockIndex++)
+        {
+            int end = blockEnds[blockIndex];
+            int framesThisBlock = Math.Min(FramesPerBlock, remainingFrames);
+            byte[] chunk = new byte[end - previousEnd];
+            Buffer.BlockCopy(fileData, dataStart + previousEnd, chunk, 0, chunk.Length);
+
+            short[][] channelsData = DecodeStereoChunk(chunk, framesThisBlock, inputPath, blockIndex);
+            WriteInterleaved(writer, channelsData, framesThisBlock, 2);
+
+            previousEnd = end;
+            remainingFrames -= framesThisBlock;
+        }
+    }
+
+    private static short[][] DecodeStereoChunk(byte[] chunk, int framesThisBlock, string inputPath, int blockIndex)
+    {
+        if (chunk.Length < 40)
+            throw new InvalidDataException("Invalid stereo chunk size in " + inputPath);
+
+        byte[] bitData = new byte[chunk.Length - 40];
+        Buffer.BlockCopy(chunk, 40, bitData, 0, bitData.Length);
+
+        int headerOffset = 0;
+        int bitOffset = 0;
+        short[][] channelsData = new short[2][];
+
+        for (int channelIndex = 0; channelIndex < 2; channelIndex++)
+        {
+            try
+            {
+                if (channelIndex > 0)
+                {
+                    // WARNO's ESCR-wrapped stereo ESS stores a 41-bit separator
+                    // between the two channel bitstreams. The older bare ESS tools
+                    // do not skip it, which makes the right channel decode as noise.
+                    bitOffset += 41;
+                }
+
+                channelsData[channelIndex] = DecodeBlock(chunk, ref headerOffset, bitData, ref bitOffset, framesThisBlock);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidDataException(
+                    "Decode failed in " + Path.GetFileName(inputPath) +
+                    " at stereo block " + blockIndex +
+                    ", channel " + channelIndex +
+                    ", chunkSize " + chunk.Length +
+                    ", frames " + framesThisBlock +
+                    ", bitData " + bitData.Length,
+                    ex);
+            }
+        }
+
+        return channelsData;
+    }
+
+    private static short[] DecodeSingleChannelChunk(byte[] chunk, int framesThisBlock, string inputPath, int blockIndex)
+    {
+        if (chunk.Length < 20)
+            throw new InvalidDataException("Invalid mono chunk size in " + inputPath);
+
+        byte[] bitData = new byte[chunk.Length - 20];
+        Buffer.BlockCopy(chunk, 20, bitData, 0, bitData.Length);
+
+        int headerOffset = 0;
+        int bitOffset = 0;
+
+        try
+        {
+            return DecodeBlock(chunk, ref headerOffset, bitData, ref bitOffset, framesThisBlock);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidDataException(
+                "Decode failed in " + Path.GetFileName(inputPath) +
+                " at chunk " + blockIndex +
+                ", chunkSize " + chunk.Length +
+                ", frames " + framesThisBlock +
+                ", bitData " + bitData.Length,
+                ex);
+        }
+    }
+
+    private static void WriteWavHeader(BinaryWriter writer, int channels, int sampleRate, int frameCount)
+    {
+        int bitsPerSample = 16;
+        int blockAlign = channels * (bitsPerSample / 8);
+        int byteRate = sampleRate * blockAlign;
+        int dataSize = frameCount * blockAlign;
+
+        writer.Write(Encoding.ASCII.GetBytes("RIFF"));
+        writer.Write(36 + dataSize);
+        writer.Write(Encoding.ASCII.GetBytes("WAVE"));
+        writer.Write(Encoding.ASCII.GetBytes("fmt "));
+        writer.Write(16);
+        writer.Write((short)1);
+        writer.Write((short)channels);
+        writer.Write(sampleRate);
+        writer.Write(byteRate);
+        writer.Write((short)blockAlign);
+        writer.Write((short)bitsPerSample);
+        writer.Write(Encoding.ASCII.GetBytes("data"));
+        writer.Write(dataSize);
+    }
+
+    private static void WriteMono(BinaryWriter writer, short[] samples)
+    {
+        for (int i = 0; i < samples.Length; i++)
+        {
+            writer.Write(samples[i]);
+        }
+    }
+
+    private static void WriteStereo(BinaryWriter writer, short[] left, short[] right, int frames)
+    {
+        for (int i = 0; i < frames; i++)
+        {
+            writer.Write(left[i]);
+            writer.Write(right[i]);
+        }
+    }
+
+    private static void WriteInterleaved(BinaryWriter writer, short[][] channelsData, int frames, int channels)
+    {
+        for (int frameIndex = 0; frameIndex < frames; frameIndex++)
+        {
+            for (int channelIndex = 0; channelIndex < channels; channelIndex++)
+            {
+                writer.Write(channelsData[channelIndex][frameIndex]);
+            }
+        }
+    }
+
+    private static short[] DecodeBlock(byte[] chunk, ref int headerOffset, byte[] bitData, ref int bitOffset, int frameCount)
+    {
+        int[] encoded = new int[frameCount];
+        short[] decoded = new short[frameCount];
+
+        int num9 = ReadInt16BE(chunk, ref headerOffset);
+        int num10 = ReadInt16BE(chunk, ref headerOffset);
+        int num11 = ReadInt16BE(chunk, ref headerOffset);
+        int num12 = ReadInt16BE(chunk, ref headerOffset);
+        int num13 = ReadInt16BE(chunk, ref headerOffset);
+        int num14 = ReadInt16BE(chunk, ref headerOffset);
+        int num15 = ReadInt16BE(chunk, ref headerOffset);
+        int num16 = ReadInt16BE(chunk, ref headerOffset);
+        int num17 = ReadInt16BE(chunk, ref headerOffset);
+        int num18 = ReadInt16BE(chunk, ref headerOffset);
+        int num20 = bitOffset - 1;
+
+        int sampleIndex = 0;
+        while (sampleIndex < frameCount)
+        {
+            int num21 = GetBit(bitData, bitOffset);
+            if (num21 > 0)
+            {
+                int num22 = 0;
+                int num23 = bitOffset - num20 - 1;
+                num20 = bitOffset;
+
+                int num30;
+                if (num23 >= 2)
+                {
+                    int num8;
+                    if (num23 >= 4)
+                    {
+                        if (num23 >= 6)
+                        {
+                            if (num23 == 24)
+                            {
+                                int num24 = 0;
+                                for (int k = 0; k < 16; k++)
+                                {
+                                    bitOffset++;
+                                    num24 = (num24 * 2) + GetBit(bitData, bitOffset);
+                                    num20++;
+                                }
+                                num23 = num24 + 24;
+                            }
+
+                            int num25 = num18;
+                            int num26 = num17;
+                            num22 = num16 + num26 + ((num25 + 1) * ((num23 >> 1) - 2));
+                            num8 = num25 + num22;
+                            num16 += 6 * FloorDiv(num16 + 2048, 2048);
+                            num17 = num26 + 6 * FloorDiv(num26 + 1024, 1024);
+                            num18 = num25 + 6 * FloorDiv(num25 + 512, 512);
+                        }
+                        else
+                        {
+                            int num27 = num17;
+                            int num28 = num18;
+                            num22 = num27 + num16;
+                            num8 = num28 + num22;
+                            num16 += 6 * FloorDiv(num16 + 2048, 2048);
+                            num17 = num27 + 6 * FloorDiv(num27 + 1024, 1024);
+                            num18 = num28 - (2 * FloorDiv(num28 + 510, 512));
+                        }
+                    }
+                    else
+                    {
+                        num22 = num16;
+                        int num29 = num17;
+                        num8 = num29 + num16;
+                        num16 = num22 + 6 * FloorDiv(num22 + 2048, 2048);
+                        num17 = num29 - (2 * FloorDiv(num29 + 1022, 1024));
+                    }
+
+                    num30 = num8;
+                }
+                else
+                {
+                    num30 = num16;
+                    num16 -= 2 * FloorDiv(num16 + 2046, 2048);
+                }
+
+                int num31 = (num30 + num22) >> 1;
+
+                if (num31 > num16)
+                {
+                    if (num31 > num17)
+                    {
+                        if (num31 <= num18)
+                            num18 -= 2 * FloorDiv(num18 + 510, 512);
+                    }
+                    else
+                    {
+                        num17 -= 2 * FloorDiv(num17 + 1022, 1024);
+                    }
+                }
+                else
+                {
+                    num16 -= 2 * FloorDiv(num16 + 2046, 2048);
+                }
+
+                int num32 = num30 - num22;
+                if (num32 > 64)
+                {
+                    int num33 = (num32 / 4) + 1;
+                    bitOffset++;
+                    num21 = GetBit(bitData, bitOffset);
+                    bitOffset++;
+                    int num34 = (num21 * 2) + GetBit(bitData, bitOffset);
+                    num20 += 2;
+                    num31 = num22 + (num33 * num34);
+                }
+
+                if ((num23 & 1) > 0)
+                    num31 = ~num31;
+
+                encoded[sampleIndex] = num31;
+                sampleIndex++;
+            }
+            bitOffset++;
+        }
+
+        for (sampleIndex = 0; sampleIndex < frameCount; sampleIndex++)
+        {
+            int num35 = encoded[sampleIndex];
+            int num27 = num11;
+            int num36 = (2 * ((2 * num13) - num15)) - (5 * num14);
+            int num37 = (2 * num11) - num12;
+            int num38 = num14;
+            num14 = num13;
+            num13 = num35 + (((num10 * num36) + 128) >> 8);
+
+            if ((num36 | num35) != 0)
+                num10 += ((((num36 ^ num35) & -536870913) | 0x40000000) >> 29);
+
+            int sample = num13 + (((num9 * num37) + 128) >> 8);
+            if (sample > short.MaxValue)
+                sample = short.MaxValue;
+            if (sample < short.MinValue)
+                sample = short.MinValue;
+
+            if ((num13 | num37) != 0)
+                num9 += ((((num13 ^ num37) & -536870913) | 0x40000000) >> 29);
+
+            num12 = num27;
+            decoded[sampleIndex] = (short)sample;
+            num11 = sample;
+            num15 = num38;
+        }
+
+        return decoded;
+    }
+
+    private static int GetBit(byte[] data, int bitIndex)
+    {
+        return (data[bitIndex / 8] >> (7 - (bitIndex % 8))) & 1;
+    }
+
+    private static int FloorDiv(int value, int divisor)
+    {
+        int quotient = value / divisor;
+        int remainder = value % divisor;
+        if (remainder != 0 && ((value < 0) != (divisor < 0)))
+            quotient--;
+        return quotient;
+    }
+
+    private static short ReadInt16BE(byte[] data, ref int offset)
+    {
+        short value = (short)((data[offset] << 8) | data[offset + 1]);
+        offset += 2;
+        return value;
+    }
+
+    private static int ReadInt32BE(byte[] data, int offset)
+    {
+        return
+            (data[offset] << 24) |
+            (data[offset + 1] << 16) |
+            (data[offset + 2] << 8) |
+            data[offset + 3];
+    }
+
+    private static int ReadInt32LE(byte[] data, int offset)
+    {
+        return
+            data[offset] |
+            (data[offset + 1] << 8) |
+            (data[offset + 2] << 16) |
+            (data[offset + 3] << 24);
+    }
+}
