@@ -5,6 +5,9 @@ using System.Text;
 
 internal static class Program
 {
+    private const int FadeOutMilliseconds = 80;
+    private const int TailSilenceMilliseconds = 120;
+
     private static int Main(string[] args)
     {
         if (args.Length == 0)
@@ -42,9 +45,13 @@ internal static class Program
         int channels = ReadInt32LE(fileData, 8);
         int sampleRate = ReadInt32LE(fileData, 16);
         int frameCount = ReadInt32LE(fileData, 20);
+        int firstBlockSize = ReadInt32BE(fileData, headerSize + 16);
 
         if (channels != 1 && channels != 2)
             throw new InvalidDataException("Only mono and stereo are supported in this converter: " + inputPath);
+
+        if (Encoding.ASCII.GetString(fileData, headerSize, 4) != "ESSH")
+            throw new InvalidDataException("Unsupported ESSH header in " + inputPath);
 
         List<int> scannedOffsets = new List<int>();
         int offsetPos = headerSize + 20;
@@ -79,20 +86,21 @@ internal static class Program
 
             if (channels == 1)
             {
-                ConvertMono(fileData, dataStart, scannedOffsets, frameCount, writer, inputPath);
+                ConvertMono(fileData, dataStart, scannedOffsets, frameCount, writer, inputPath, firstBlockSize);
             }
             else
             {
-                ConvertStereo(fileData, dataStart, scannedOffsets, frameCount, writer, inputPath);
+                ConvertStereo(fileData, dataStart, scannedOffsets, frameCount, writer, inputPath, firstBlockSize);
             }
         }
+
+        SmoothWavEnd(outputPath, channels, sampleRate, frameCount);
 
         Console.WriteLine(Path.GetFileName(inputPath) + " -> " + Path.GetFileName(outputPath));
     }
 
-    private static void ConvertMono(byte[] fileData, int dataStart, List<int> scannedOffsets, int frameCount, BinaryWriter writer, string inputPath)
+    private static void ConvertMono(byte[] fileData, int dataStart, List<int> scannedOffsets, int frameCount, BinaryWriter writer, string inputPath, int firstBlockSize)
     {
-        int firstBlockSize = scannedOffsets[1] - scannedOffsets[0];
         List<int> blockEnds = new List<int>(scannedOffsets.Count + 1);
         blockEnds.Add(firstBlockSize);
         blockEnds.AddRange(scannedOffsets);
@@ -116,10 +124,9 @@ internal static class Program
         }
     }
 
-    private static void ConvertStereo(byte[] fileData, int dataStart, List<int> scannedOffsets, int frameCount, BinaryWriter writer, string inputPath)
+    private static void ConvertStereo(byte[] fileData, int dataStart, List<int> scannedOffsets, int frameCount, BinaryWriter writer, string inputPath, int firstBlockSize)
     {
         const int FramesPerBlock = 512;
-        int firstBlockSize = scannedOffsets[1] - scannedOffsets[0];
         List<int> blockEnds = new List<int>(scannedOffsets.Count + 1);
         blockEnds.Add(firstBlockSize);
         blockEnds.AddRange(scannedOffsets);
@@ -259,6 +266,47 @@ internal static class Program
                 writer.Write(channelsData[channelIndex][frameIndex]);
             }
         }
+    }
+
+    private static void SmoothWavEnd(string outputPath, int channels, int sampleRate, int frameCount)
+    {
+        byte[] wavData = File.ReadAllBytes(outputPath);
+        int blockAlign = channels * 2;
+        int dataOffset = 44;
+        int dataSize = frameCount * blockAlign;
+
+        if (wavData.Length < dataOffset + dataSize)
+            throw new InvalidDataException("Invalid WAV size after conversion: " + outputPath);
+
+        int fadeFrames = Math.Min(frameCount, (sampleRate * FadeOutMilliseconds) / 1000);
+        if (fadeFrames > 1)
+        {
+            int firstFadeFrame = frameCount - fadeFrames;
+            for (int fadeFrameIndex = 0; fadeFrameIndex < fadeFrames; fadeFrameIndex++)
+            {
+                double scale = (double)(fadeFrames - 1 - fadeFrameIndex) / (fadeFrames - 1);
+                int frameIndex = firstFadeFrame + fadeFrameIndex;
+
+                for (int channelIndex = 0; channelIndex < channels; channelIndex++)
+                {
+                    int sampleOffset = dataOffset + (frameIndex * blockAlign) + (channelIndex * 2);
+                    short sample = BitConverter.ToInt16(wavData, sampleOffset);
+                    short fadedSample = (short)Math.Round(sample * scale);
+                    wavData[sampleOffset] = (byte)(fadedSample & 0xFF);
+                    wavData[sampleOffset + 1] = (byte)((fadedSample >> 8) & 0xFF);
+                }
+            }
+        }
+
+        int tailFrames = (sampleRate * TailSilenceMilliseconds) / 1000;
+        int tailSize = tailFrames * blockAlign;
+        int newDataSize = dataSize + tailSize;
+        Array.Resize(ref wavData, dataOffset + newDataSize);
+
+        WriteInt32LE(wavData, 4, 36 + newDataSize);
+        WriteInt32LE(wavData, 40, newDataSize);
+
+        File.WriteAllBytes(outputPath, wavData);
     }
 
     private static short[] DecodeBlock(byte[] chunk, ref int headerOffset, byte[] bitData, ref int bitOffset, int frameCount)
@@ -452,5 +500,13 @@ internal static class Program
             (data[offset + 1] << 8) |
             (data[offset + 2] << 16) |
             (data[offset + 3] << 24);
+    }
+
+    private static void WriteInt32LE(byte[] data, int offset, int value)
+    {
+        data[offset] = (byte)(value & 0xFF);
+        data[offset + 1] = (byte)((value >> 8) & 0xFF);
+        data[offset + 2] = (byte)((value >> 16) & 0xFF);
+        data[offset + 3] = (byte)((value >> 24) & 0xFF);
     }
 }

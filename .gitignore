@@ -1,3 +1,6 @@
 *.user
 *.tmp
 *.log
+*.ess
+*.wav
+converted_wav/
